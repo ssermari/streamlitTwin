@@ -1,6 +1,10 @@
 """
 testPlanner.py - Streamlit page for building and sending JSON test calls
-to the AI path planning agent (AWS Bedrock AgentCore).
+to the path planner (AWS Bedrock AgentCore).
+
+The JSON in an Input box is sent as a structured request, so it goes straight
+to the planner: no language model reads or rewrites it, and every field
+(pallets, carrier_type, carrier_types, stow_gap_cells, ...) arrives as typed.
 
 Environment variables:
     AWS_KEY        (or AWS-KEY)
@@ -16,6 +20,7 @@ from datetime import date
 
 import boto3
 import pymongo
+from botocore.config import Config
 from pymongo.errors import PyMongoError
 import streamlit as st
 from PIL import Image, ImageDraw
@@ -99,11 +104,19 @@ def get_agent_client(key, secret):
         aws_secret_access_key=secret,
         region_name="us-east-1",
     )
-    return session.client("bedrock-agentcore")
+    # A run can take minutes. boto3's defaults (60 s read timeout, then retries)
+    # would give up early and send the same mission again.
+    return session.client(
+        "bedrock-agentcore",
+        config=Config(read_timeout=840, connect_timeout=10, retries={"max_attempts": 0}),
+    )
 
 
-def invoke_agent(agent_core_client, agent_arn, session_id, prompt):
-    payload = json.dumps({"prompt": prompt}).encode()
+def invoke_agent(agent_core_client, agent_arn, session_id, payload_json):
+    """payload_json: the request body, {"mission": {...}}, as a JSON string.
+    Never wrap it in {"prompt": ...}: that sends it through the language model,
+    which drops pallets, carrier_types and stow_gap_cells."""
+    payload = payload_json.encode("utf-8")
     response = agent_core_client.invoke_agent_runtime(
         agentRuntimeArn=agent_arn,
         runtimeSessionId=session_id,
@@ -128,10 +141,6 @@ def process_response(response):
         return response
 
 
-def flatten_prompt(prompt):
-    return prompt.replace("\r\n", "  ").replace("\n", "  ")
-
-
 def describe_json_error(text: str, err: json.JSONDecodeError) -> str:
     lines = text.splitlines()
     bad_line = lines[err.lineno - 1] if 0 < err.lineno <= len(lines) else ""
@@ -151,6 +160,22 @@ def show_error(msg: str):
         st.code(rest, language="text")
 
 
+def show_status(reply):
+    """The planner's outcome in one line, so a refusal is visible without
+    opening the returned JSON."""
+    if not isinstance(reply, dict):
+        return
+    if reply.get("error"):
+        st.error(f"Planner refused the request: {reply['error']}")
+        return
+    result = reply.get("result")
+    if isinstance(result, dict) and result.get("status"):
+        line = f"Planner status: {result['status']}"
+        if result.get("reason"):
+            line += f" - {result['reason']}"
+        (st.success if result["status"] in ("success", "done") else st.warning)(line)
+
+
 def parse_meta_prompt(text: str):
     """(dict, error_message). Blank = no extra fields; otherwise it must be a
     JSON object, since its fields are merged into the mission."""
@@ -162,7 +187,7 @@ def parse_meta_prompt(text: str):
         return None, f"Meta Prompt is not valid JSON: {describe_json_error(text, e)}"
     if not isinstance(meta, dict):
         return None, ("Meta Prompt must be a JSON object, e.g. "
-                      '{"carrier_type": "C52X52"}')
+                      '{"carrier_type": "C13X13"}')
     return meta, None
 
 
@@ -280,6 +305,7 @@ DEFAULT_JSON = """{
         "flow": "induct_build"
       }
     ],
+    "carrier_type": "C52X52",
     "continue": true,
     "parked_carriers": 28,
     "budget_s": 20
@@ -287,11 +313,9 @@ DEFAULT_JSON = """{
 }"""
 
 # Default for Input boxes when the selected map name starts with "Sortation"
-# (case-insensitive). test_id / map below are replaced by the header values
-# at run time.
+# (case-insensitive). It names no test_id / map, so the header values are used.
 SORTATION_DEFAULT_JSON = """{
   "mission": {
-    "map": "Sortation-Example-1",
     "carrier_type": "C9X9",
     "pallets": [
       {
@@ -593,12 +617,6 @@ SESSION_ID = st.session_state["tp_session_id"]
 # Only the map name + versionId are used here; the map itself is never drawn.
 # ---------------------------------------------------------------------------
 DEFAULT_ZONE_MAP_COLLECTION = "target_logical_maps"
-META_PROMPT_DEFAULT = '{"carrier_type": "C52X52"}'
-SORTATION_META_PROMPT_DEFAULT = ""  # Sortation maps: no Meta Prompt by default
-
-
-def default_meta_prompt(map_name) -> str:
-    return SORTATION_META_PROMPT_DEFAULT if is_sortation_map(map_name) else META_PROMPT_DEFAULT
 
 
 @st.cache_resource
@@ -751,20 +769,15 @@ with st.container(key="tp_header"):
         value=f"test-name-{date.today().isoformat()}",
         key=f"testid_{gen}",
     )
-    # Meta Prompt default depends on the selected map; an untouched default
-    # follows map changes, an edited Meta Prompt is left alone.
-    _want_meta = default_meta_prompt(sel_map_name)
-    _cur_meta = st.session_state.get(meta_key)
-    if _cur_meta is None or (_cur_meta in (META_PROMPT_DEFAULT, SORTATION_META_PROMPT_DEFAULT)
-                             and _cur_meta != _want_meta):
-        st.session_state[meta_key] = _want_meta
+    # Always starts blank and stays as the user leaves it.
     meta_raw = st.text_area(
-        "Meta Prompt",
+        "Meta Prompt (optional)",
         key=meta_key,
         height=68,  # Streamlit's minimum; CSS below trims it to one line
-        help="Meta Prompt fields as a JSON object, such as carrier type. They are "
-             "added to the mission right after test_id / map. Drag the bottom-right "
-             "corner to make the box taller.",
+        help="Optional. Leave it blank to send the Input JSON as typed. Fields here "
+             "(a JSON object) are added to the mission of every Input and replace "
+             "the same field in the Input. Drag the bottom-right corner to make the "
+             "box taller.",
     )
     _, _meta_err = parse_meta_prompt(meta_raw)
     if _meta_err:
@@ -777,7 +790,7 @@ left, right = st.columns(2, gap="large")
 
 
 def run_test(idx: int, meta_raw: str, raw_json: str):
-    """Validate, build the prompt, call the agent, record the output."""
+    """Validate, complete the mission, call the planner, record the output."""
     entry = {"idx": idx, "test_id": test_id, "time": time.strftime("%H:%M:%S")}
 
     meta, meta_err = parse_meta_prompt(meta_raw)
@@ -793,7 +806,6 @@ def run_test(idx: int, meta_raw: str, raw_json: str):
         st.session_state["tp_outputs"].append(entry)
         return
 
-    # Stamp the Test ID into the mission object (last key, overwrites any existing one)
     mission = parsed.get("mission") if isinstance(parsed, dict) else None
     if not isinstance(mission, dict):
         entry["error"] = (
@@ -801,31 +813,18 @@ def run_test(idx: int, meta_raw: str, raw_json: str):
         )
         st.session_state["tp_outputs"].append(entry)
         return
-    # test_id: replaced in place if the input already has one; otherwise it
-    # takes the place of the input's "map" if there is one, else it goes at
-    # the end. Right after it come "map" (the selected map name, or with no
-    # map selected any "map" typed in the input) and then every Meta Prompt
-    # field, which replaces the same field in the input.
-    map_value = sel_map_name if sel_map_name else mission.get("map")
+    # The Input wins: a test_id or map typed there is sent as is, and the header
+    # values only fill in the ones it leaves out. Meta Prompt fields, if any,
+    # are then added and replace the same field in the Input.
     meta = {k: v for k, v in meta.items() if k not in ("test_id", "map")}
-    if "test_id" not in mission and "map" in mission:
-        mission = {("test_id" if k == "map" else k): v for k, v in mission.items()}
-        parsed["mission"] = mission
-    for k in ("map", *meta):
-        mission.pop(k, None)
-    if "test_id" not in mission:
-        mission["test_id"] = None
-    rebuilt = {}
-    for k, v in mission.items():
-        if k == "test_id":
-            rebuilt["test_id"] = test_id.strip()
-            if map_value:
-                rebuilt["map"] = map_value
-            rebuilt.update(meta)
-        else:
-            rebuilt[k] = v
-    mission.clear()
-    mission.update(rebuilt)
+    head = {"test_id": mission.get("test_id") or test_id.strip()}
+    map_value = mission.get("map") or sel_map_name
+    if map_value:
+        head["map"] = map_value
+    rest = {k: v for k, v in mission.items() if k not in ("test_id", "map")}
+    parsed["mission"] = {**head, **rest, **meta}
+    entry["test_id"] = head["test_id"]
+    entry["map"] = map_value
 
     missing = [n for n, v in (("AWS_KEY", AWS_KEY), ("AWS_SECRET", AWS_SECRET),
                               ("AWS_AGENT_ARN", AGENT_ARN)) if not v]
@@ -834,14 +833,14 @@ def run_test(idx: int, meta_raw: str, raw_json: str):
         st.session_state["tp_outputs"].append(entry)
         return
 
-    prompt = json.dumps(parsed, separators=(",", ":"))
-    entry["prompt"] = prompt
+    payload_json = json.dumps(parsed, separators=(",", ":"))
+    entry["payload"] = payload_json
     entry["sent_json"] = parsed
 
     start = time.perf_counter()
     try:
         client = get_agent_client(AWS_KEY, AWS_SECRET)
-        response = invoke_agent(client, AGENT_ARN, SESSION_ID, prompt)
+        response = invoke_agent(client, AGENT_ARN, SESSION_ID, payload_json)
         result = process_response(response)
         entry["raw_lines"], entry["pretty"] = to_pretty(result)
     except Exception as e:  # surface AWS / network errors in the output pane
@@ -888,7 +887,8 @@ with right:
     # Newest result first
     for entry in reversed(st.session_state["tp_outputs"]):
         with st.container(border=True):
-            st.caption(f"{entry['time']} · Test ID: {entry['test_id']}")
+            st.caption(f"{entry['time']} · Test ID: {entry['test_id']}"
+                       + (f" · Map: {entry['map']}" if entry.get("map") else ""))
             if "seconds" in entry:
                 st.markdown(
                     f"**Executed planning input - {entry['idx']} in {entry['seconds']:.2f} seconds.**"
@@ -896,11 +896,12 @@ with right:
             if entry.get("error"):
                 show_error(entry["error"])
                 continue
-            with st.expander("Prompt sent"):
-                st.markdown("Mission JSON (incl. test_id, map and Meta Prompt):")
+            show_status(entry.get("pretty"))
+            with st.expander("Request sent"):
+                st.markdown("Mission JSON (incl. test_id, map and any Meta Prompt fields):")
                 st.code(json.dumps(entry["sent_json"], indent=2), language="json")
                 st.caption("Exact payload sent (compact JSON in one string):")
-                st.code(json.dumps({"prompt": entry["prompt"]}), language="json", wrap_lines=True)
+                st.code(entry["payload"], language="json", wrap_lines=True)
             if entry.get("raw_lines"):
                 st.markdown("Returned lines:")
                 st.code("\n".join(entry["raw_lines"]), language="text")
