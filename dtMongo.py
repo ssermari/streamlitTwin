@@ -91,7 +91,7 @@ st.title("Radiant Digital Twin")
 # between keyframes on every animation frame, so there are no per-sub-frame
 # server round trips. SPEED_MS is the time one move (one keyframe -> the next)
 # takes; digitalTwin snapshots are further apart, so they get a multiplier.
-SPEED_MS = {"Slow": 600, "Normal": 300, "Fast": 120, "Turbo": 40}
+SPEED_MS = {"Real time": 1000, "Slow": 600, "Normal": 300, "Fast": 120, "Turbo": 40}
 DIGITAL_TWIN_STEP_MULT = 3
 PLAYER_BAR_PX = 36
 
@@ -1162,8 +1162,10 @@ with ctrl1:
 with ctrl2:
     speed_level = st.select_slider(
         "Playback speed",
-        options=["Slow", "Normal", "Fast", "Turbo"],
+        options=list(SPEED_MS),
         value="Normal",
+        help="One planned step is 1 second. Real time plays it in 1 second; Normal "
+             "plays it in 0.3 s, so a 2 second wait lasts 0.6 s on screen.",
     )
     step_ms = SPEED_MS[speed_level]
 
@@ -1335,13 +1337,24 @@ def prep_digital_twin(events):
             "step_ms": step_ms * DIGITAL_TWIN_STEP_MULT, "autoplay": True}
 
 
+def trim_idle_tail(keyframes, labels) -> int:
+    """Drop the repeated frames after the last move (in place); returns how many."""
+    n = 0
+    while len(keyframes) > 1 and keyframes[-1] == keyframes[-2]:
+        keyframes.pop()
+        labels.pop()
+        n += 1
+    return n
+
+
 def prep_path_planning(events):
     """pathPlanningEvents*: one event per carrier, each holding that carrier's
     whole 'path'. After the version filter and per-carrier de-duplication,
     keyframe k holds every carrier's position after k moves, so all carriers
     move together (a shorter path waits at its last point). Steps where no
-    carrier moves at all are dropped. Returns the payload the browser player
-    animates, or None."""
+    carrier moves are kept: they are planned waits (for example signal_wait_s
+    at a load station). Only the idle tail after the last move is dropped.
+    Returns the payload the browser player animates, or None."""
     events_placeholder.dataframe(
         path_events_table(events, LOADED_MAP_VERSION),
         hide_index=True, use_container_width=True,
@@ -1380,14 +1393,14 @@ def prep_path_planning(events):
         pts = tracks[cid]
         return list(pts[min(k, len(pts) - 1)])
 
-    keyframes, labels, skipped = [], [], 0
+    keyframes, labels = [], []
     for k in range(n_steps):
         frame = [pos_at(cid, k) for cid in ids]
-        if keyframes and frame == keyframes[-1]:
-            skipped += 1          # nobody moved this step: nothing to show
-            continue
+        waiting = bool(keyframes) and frame == keyframes[-1]
         keyframes.append(frame)
-        labels.append(f"Step {k}/{n_steps - 1}  ·  {len(ids)} carrier(s)  ·  map v{LOADED_MAP_VERSION}")
+        labels.append(f"Step {k}/{n_steps - 1}  ·  {len(ids)} carrier(s)  ·  map v{LOADED_MAP_VERSION}"
+                      + ("  ·  waiting" if waiting else ""))
+    skipped = trim_idle_tail(keyframes, labels)
 
     log_lines = []
     for cid in ids:
@@ -1408,7 +1421,7 @@ def prep_path_planning(events):
            f"{stats['matching']} match map version {LOADED_MAP_VERSION} → ")
         + f"{stats['duplicates']} duplicate(s) removed → "
         f"{stats['carriers']} carrier(s), {n_steps - 1} move(s) each (limit "
-        f"{moves_to_play}); {skipped} idle step(s) skipped. Playing in the player "
+        f"{moves_to_play}); {skipped} idle step(s) trimmed. Playing in the player "
         f"below: pause, restart or scrub with the bar above the map."
     )
     return {"ids": ids, "pos": keyframes, "labels": labels, "halves": halves,
@@ -1493,19 +1506,22 @@ def prep_path_planning_multi_batch(events, tid_value):
                 pts = tracks[cid]
                 cur[cid] = list(pts[min(k, len(pts) - 1)])
             frame = [list(cur[cid]) for cid in ids]
-            if keyframes and frame == keyframes[-1]:
-                skipped += 1          # nobody moved this step: nothing to show
+            waiting = bool(keyframes) and frame == keyframes[-1]
+            if waiting and k == 0:
+                skipped += 1          # a batch starts where the last one ended
                 continue
-            keyframes.append(frame)
+            keyframes.append(frame)   # a later repeat is a planned wait: keep it
             labels.append(
                 f"Batch {bi}/{total_b}  ·  {fmt_ms(ts)}  ·  step {k}/{n_steps - 1}  ·  "
                 f"{len(batch_ids)} carrier(s)"
+                + ("  ·  waiting" if waiting else "")
             )
         log_lines.append(
             f"Batch {bi}/{total_b} — {fmt_ms(ts)} — {n_steps - 1} move(s) — carriers: "
             f"`{', '.join(batch_ids)}`"
         )
 
+    skipped += trim_idle_tail(keyframes, labels)
     st.session_state.log_lines = log_lines
     set_final_positions(ids, keyframes[-1], halves)
 
@@ -1518,7 +1534,7 @@ def prep_path_planning_multi_batch(events, tid_value):
         + f"{total_dupes} duplicate(s) removed → {total_b} batch(es) played "
         + (f"({skipped_batches} batch(es) had no playable events and were skipped) → "
            if skipped_batches else "→ ")
-        + f"{len(ids)} carrier(s) total; {skipped} idle step(s) skipped. Batches play "
+        + f"{len(ids)} carrier(s) total; {skipped} idle step(s) trimmed. Batches play "
         f"one after another, in created_at order. Playing in the player below: pause, "
         f"restart or scrub with the bar above the map."
     )
